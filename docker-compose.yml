@@ -2,6 +2,7 @@ name: crypto-streaming-lakehouse
 
 services:
   postgres:
+    container_name: postgres
     image: postgres:13
     environment:
       POSTGRES_USER: airflow
@@ -18,25 +19,34 @@ services:
       retries: 5
 
   airflow-webserver:
-    build: ./airflow
+    container_name: airflow-webserver
+
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    # copia jars externos para o site-packages do pyspark antes de iniciar o airflow
     command: >
-      bash -c "airflow db migrate &&
+      bash -c "
+               airflow db migrate &&
                airflow users create --username admin --password admin --firstname admin --lastname admin --role Admin --email admin@example.com || true &&
                airflow webserver"
     ports:
       - "8080:8080"
     environment:
+    
+
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
-      AIRFLOW_CONN_SPARK_LOCAL: "spark://spark-master:7077"
-      _PIP_ADDITIONAL_REQUIREMENTS: "apache-airflow-providers-apache-spark confluent-kafka[avro]"
+      #_PIP_ADDITIONAL_REQUIREMENTS: "apache-airflow-providers-apache-spark confluent-kafka[avro]"
+      # garante que pyspark veja os jars copiados
+      #PYSPARK_SUBMIT_ARGS: "--jars /home/airflow/.local/lib/python3.12/site-packages/pyspark/jars/* pyspark-shell"
     volumes:
       - ./dags:/opt/airflow/dags
       - ./external-jars:/opt/external-jars
       - ./logs:/opt/airflow/logs
-      - ./spark/jobs:/opt/spark/jobs             # seus jobs Python
+      - ./spark/jobs:/opt/spark/jobs
       - ./warehouse:/opt/spark-warehouse
-      - ./spark/schemas:/opt/spark/schemas       # schemas (trade.avsc)
+      - ./spark/schemas:/opt/spark/schemas
       - ./airflow-init.sh:/opt/airflow/airflow-init.sh
       - ./airflow/requirements.txt:/requirements.txt
     depends_on:
@@ -45,13 +55,23 @@ services:
     restart: unless-stopped
 
   airflow-scheduler:
-    build: ./airflow
-    command: airflow scheduler
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    container_name: airflow-scheduler
+
+    # mesmo comportamento: copia jars antes de iniciar o scheduler
+    command: >    
+      bash -c "airflow scheduler"
+
     environment:
+      #AIRFLOW_CONN_SPARK_DEFAULT: spark://spark-master:7077?deploy_mode=client
+      
+
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
-      AIRFLOW_CONN_SPARK_LOCAL: "spark://spark-master:7077"
-      _PIP_ADDITIONAL_REQUIREMENTS: "apache-airflow-providers-apache-spark"
+      #_PIP_ADDITIONAL_REQUIREMENTS: "apache-airflow-providers-apache-spark"
+      #PYSPARK_SUBMIT_ARGS: "--jars /home/airflow/.local/lib/python3.12/site-packages/pyspark/jars/* pyspark-shell"
     volumes:
       - ./dags:/opt/airflow/dags
       - ./external-jars:/opt/external-jars
@@ -62,10 +82,13 @@ services:
       - ./airflow/requirements.txt:/requirements.txt
     depends_on:
       - airflow-webserver
+    
     restart: unless-stopped
 
   zookeeper:
     image: confluentinc/cp-zookeeper:7.7.1
+    container_name: zookeeper
+
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
     ports:
@@ -74,6 +97,7 @@ services:
 
   kafka:
     image: confluentinc/cp-kafka:7.7.1
+    container_name: kafka
     depends_on:
       - zookeeper
     ports:
@@ -81,11 +105,38 @@ services:
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    healthcheck:
+      test: ["CMD", "bash", "-c", "kafka-broker-api-versions --bootstrap-server localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+
+
+  producer:
+    build: ./producer
+    container_name: producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
     restart: unless-stopped
 
+
+
+
   schema-registry:
+    container_name: schema-registry
+
     image: confluentinc/cp-schema-registry:7.7.1
     depends_on:
       - kafka
@@ -93,10 +144,18 @@ services:
       - "8081:8081"
     environment:
       SCHEMA_REGISTRY_HOST_NAME: schema-registry
-      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:9092
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka:9092
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/subjects"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
 
   minio:
+    container_name: minio
     image: minio/minio
     command: server /data --console-address ":9001"
     ports:
@@ -109,17 +168,18 @@ services:
       - ./minio/data:/data
     restart: unless-stopped
 
-  # ---------- SPARK (imagens oficiais) ----------
   spark-master:
-    image: apache/spark:3.5.3
-    container_name: crypto-streaming-lakehouse-spark-master-1
+    image: apache/spark:4.0.1
+    container_name: spark-master
     environment:
       - SPARK_NO_DAEMONIZE=true
+      - SPARK_MASTER_PORT=7077
+      - SPARK_MASTER_WEBUI_PORT=8080
+      - SPARK_DRIVER_EXTRA_CLASSPATH=/opt/external-jars/*
+      - SPARK_EXECUTOR_EXTRA_CLASSPATH=/opt/external-jars/*
       - AWS_ACCESS_KEY_ID=minioadmin
       - AWS_SECRET_ACCESS_KEY=minioadmin
-      - SPARK_DAEMON_JAVA_OPTS=-Dspark.hadoop.fs.s3a.endpoint=http://minio:9000 -Dspark.hadoop.fs.s3a.path.style.access=true -Dspark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem
-      - SPARK_DRIVER_EXTRA_OPTS=-Dspark.hadoop.fs.s3a.endpoint=http://minio:9000 -Dspark.hadoop.fs.s3a.path.style.access=true
-      - SPARK_EXECUTOR_EXTRA_OPTS=-Dspark.hadoop.fs.s3a.endpoint=http://minio:9000 -Dspark.hadoop.fs.s3a.path.style.access=true
+
     ports:
       - "8082:8080"
       - "7077:7077"
@@ -129,24 +189,24 @@ services:
       - ./spark/schemas:/opt/spark/schemas
       - ./warehouse:/opt/spark-warehouse
     command: >
-      bash -c "/opt/spark/bin/spark-class org.apache.spark.deploy.master.Master --host spark-master --port 7077 --webui-port 8080"
-    restart: unless-stopped
-
+      bash -c "/opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+      --host spark-master --port 7077 --webui-port 8080"
 
   spark-worker:
-    image: apache/spark:3.5.3
-    container_name: crypto-streaming-lakehouse-spark-worker-1
+    image: apache/spark:4.0.1
+    container_name: spark-worker
     depends_on:
       - spark-master
     environment:
       - SPARK_NO_DAEMONIZE=true
       - SPARK_WORKER_CORES=2
       - SPARK_WORKER_MEMORY=2g
+      - SPARK_WORKER_PORT=7078
+      - SPARK_DRIVER_EXTRA_CLASSPATH=/opt/external-jars/*
+      - SPARK_EXECUTOR_EXTRA_CLASSPATH=/opt/external-jars/*
       - AWS_ACCESS_KEY_ID=minioadmin
       - AWS_SECRET_ACCESS_KEY=minioadmin
-      - SPARK_DAEMON_JAVA_OPTS=-Dspark.hadoop.fs.s3a.endpoint=http://minio:9000 -Dspark.hadoop.fs.s3a.path.style.access=true -Dspark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem
-      - SPARK_DRIVER_EXTRA_OPTS=-Dspark.hadoop.fs.s3a.endpoint=http://minio:9000 -Dspark.hadoop.fs.s3a.path.style.access=true
-      - SPARK_EXECUTOR_EXTRA_OPTS=-Dspark.hadoop.fs.s3a.endpoint=http://minio:9000 -Dspark.hadoop.fs.s3a.path.style.access=true
+
     volumes:
       - ./external-jars:/opt/external-jars
       - ./spark/jobs:/opt/spark/jobs
@@ -154,23 +214,6 @@ services:
       - ./warehouse:/opt/spark-warehouse
     command: >
       bash -c "/opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077"
-    restart: unless-stopped
-
-
-  trino:
-    image: trinodb/trino:445
-    ports:
-      - "8083:8081"
-    volumes:
-      - ./trino/catalog:/etc/trino/catalog
-    restart: unless-stopped
-
-  binance-producer:
-    build: ./producer
-    depends_on:
-      - kafka
-      - schema-registry
-    restart: always
 
 volumes:
   postgres_data:

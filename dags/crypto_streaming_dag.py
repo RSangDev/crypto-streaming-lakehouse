@@ -3,54 +3,60 @@ from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOpe
 from datetime import datetime
 
 with DAG(
-    "crypto_streaming_dag",
+    dag_id="crypto_streaming_dag",
     start_date=datetime(2025, 1, 1),
-    schedule=None,
+    schedule_interval=None,
     catchup=False,
 ) as dag:
 
-    run_streaming = SparkSubmitOperator(
+    run = SparkSubmitOperator(
         task_id="run_streaming",
-
-        # Caminho do job dentro do container
         application="/opt/spark/jobs/streaming_lakehouse.py",
+        conn_id="spark_default",
+        name="arrow-spark",
 
-        # Conexão configurada no Airflow UI
-        conn_id="spark_local",
+        spark_binary="/opt/spark/bin/spark-submit",  # 🔥 ESSENCIAL
 
-        name="crypto_streaming_job",
+        deploy_mode="client",   # 👈 ESSENCIAL
+
+
+
+
+
+
+        # 🔥 AQUI É ONDE OS JARS DEVEM SER PASSADOS
+        jars=",".join([
+            "/opt/external-jars/delta-spark_2.13-4.0.0.jar",
+            "/opt/external-jars/spark-sql-kafka-0-10_2.13-4.0.1.jar",
+            "/opt/external-jars/spark-token-provider-kafka-0-10_2.13-4.0.1.jar",
+            "/opt/external-jars/spark-avro_2.13-4.0.1.jar",
+            "/opt/external-jars/aws-java-sdk-bundle-1.12.262.jar",
+            "/opt/external-jars/hadoop-aws-3.3.6.jar",
+            "/opt/external-jars/delta-storage-4.0.0.jar",
+
+            "/opt/external-jars/kafka-clients-3.7.0.jar",
+            "/opt/external-jars/commons-pool2-2.11.1.jar",
+        ]),
+
         verbose=True,
 
-        # IMPORTANTE: master definido via conf
-        conf={
-            "spark.master": "spark://spark-master:7077",
+        executor_cores=2,
+        executor_memory="2g",
+        driver_memory="2g",
 
-            # Delta Lake
+        conf={
+            "spark.driver.host": "airflow-webserver",
+            "spark.driver.bindAddress": "0.0.0.0",
+
             "spark.sql.extensions": "io.delta.sql.DeltaSparkSessionExtension",
             "spark.sql.catalog.spark_catalog": "org.apache.spark.sql.delta.catalog.DeltaCatalog",
 
-            # JARs necessários
-            "spark.jars": ",".join([
-                "file:///opt/external-jars/delta-core_2.12-2.4.0.jar",
-                "file:///opt/external-jars/delta-storage-2.4.0.jar",
-                "file:///opt/external-jars/hadoop-aws-3.3.4.jar",
-                "file:///opt/external-jars/hadoop-common-3.3.4.jar",
-                "file:///opt/external-jars/aws-java-sdk-bundle-1.12.262.jar",
-                "file:///opt/external-jars/spark-sql-kafka-0-10_2.12-3.5.3.jar",
-                "file:///opt/external-jars/kafka-clients-3.3.1.jar",
-                "file:///opt/external-jars/spark-avro_2.12-3.5.3.jar",
-            ]),
-
-            # MinIO
+            # S3 configs
             "spark.hadoop.fs.s3a.access.key": "minioadmin",
             "spark.hadoop.fs.s3a.secret.key": "minioadmin",
             "spark.hadoop.fs.s3a.endpoint": "http://minio:9000",
-            "spark.hadoop.fs.s3a.path.style.access": "true",
+            "spark.hadoop.fs.s3a.path.style.access": True,
             "spark.hadoop.fs.s3a.impl": "org.apache.hadoop.fs.s3a.S3AFileSystem",
+            "spark.hadoop.fs.s3a.connection.ssl.enabled": False,
         },
-
-        # Recursos
-        executor_cores=2,
-        executor_memory="2g",
-        driver_memory="1g",
     )

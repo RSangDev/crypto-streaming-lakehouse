@@ -4,9 +4,12 @@ from pyspark.sql.functions import (
     col, to_timestamp, window, current_date,
     first, last, max as spark_max, min as spark_min, sum as spark_sum
 )
+from pyspark.sql.types import DoubleType
 from pathlib import Path
 
-# --- Schema Avro
+# ============================================================
+# 1. --- Schema Avro (lembrando: Spark 4 NÃO inclui Avro built-in)
+# ============================================================
 schema_path = Path("/opt/spark/schemas/trade.avsc")
 if not schema_path.exists():
     raise FileNotFoundError(f"Schema Avro não encontrado: {schema_path}")
@@ -14,52 +17,74 @@ if not schema_path.exists():
 avro_schema = schema_path.read_text(encoding="utf-8")
 avro_options = {"mode": "PERMISSIVE"}
 
-# --- Spark Session
-# IMPORTANT:
-#  - Não use wildcard "/opt/external-jars/*": o Spark via spark-submit/airflow não resolve isso.
-#  - Passe os JARs explicitamente nos confs (ou via --jars no spark-submit). Aqui definimos explicitamente.
+
+# ============================================================
+# 2. --- Spark Session com Delta Lake 4.0.0
+# ============================================================
 spark = (
     SparkSession.builder
     .appName("streaming")
-    .config("spark.jars", ",".join([
-        "file:///opt/external-jars/delta-core_2.12-2.4.0.jar",
-        "file:///opt/external-jars/delta-storage-2.4.0.jar",
-        "file:///opt/external-jars/hadoop-aws-3.3.4.jar",
-        "file:///opt/external-jars/hadoop-common-3.3.4.jar",
-        "file:///opt/external-jars/aws-java-sdk-bundle-1.12.262.jar",
-        "file:///opt/external-jars/spark-sql-kafka-0-10_2.12-3.5.3.jar",
-        "file:///opt/external-jars/kafka-clients-3.3.1.jar",
-        "file:///opt/external-jars/spark-avro_2.12-3.5.3.jar",
-    ]))
-    # deixe o master/via spark-submit; Airflow SparkSubmit passará o master
     .config("spark.hadoop.fs.s3a.endpoint", "http://minio:9000")
     .config("spark.hadoop.fs.s3a.access.key", "minioadmin")
     .config("spark.hadoop.fs.s3a.secret.key", "minioadmin")
     .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
     .config("spark.hadoop.fs.s3a.path.style.access", "true")
+    .config("fs.s3a.connection.establish.timeout", "30000")  # 30s
+    .config("fs.s3a.threads.keepalivetime", "60000")         # 60s
+    .config("hadoop.service.shutdown.timeout", "30000")      # 30s
+    .config("fs.s3a.connection.timeout", "200000")           # 200s
+    .config("fs.s3a.assume.role.session.duration", "3600000")  # 1 hora
+    .config("fs.s3a.connection.timeout", "900000")
+    .config("fs.s3a.retry.throttle.interval", "100")
+    .config("fs.s3a.multipart.purge.age" , "86400000")  # 1 dia
+    .config("fs.s3a.threads.keepalivetime","60000") #60s
+    .config("fs.s3a.connection.ttl", "300000")
+
+    # Delta Lake 4.0.0 (obrigatório para Spark 4.x)
     .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
     .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+    .config("spark.hadoop.fs.s3a.aws.credentials.provider",
+            "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider")
+
     .getOrCreate()
 )
 
-# --- Kafka (stream)
+spark.sparkContext.setLogLevel("INFO")
+
+
+# ============================================================
+# 3. --- Kafka Stream
+# ============================================================
 df = (
     spark.readStream.format("kafka")
     .option("kafka.bootstrap.servers", "kafka:9092")
     .option("subscribe", "binance-trades")
-    .option("startingOffsets", "latest")
+    .option("startingOffsets", "earliest")
+    .option("failOnDataLoss", "false")
     .load()
 )
 
-# --- Avro -> columns
-trade_df = df.select(
-    from_avro(col("value"), avro_schema, avro_options).alias("trade")
-).select("trade.*")
+# ============================================================
+# 4. --- AVRO → DataFrame
+# ============================================================
+trade_df = (
+    df.select(from_avro(col("value"), avro_schema, avro_options).alias("trade"))
+      .select(
+          col("trade.symbol").cast("string").alias("symbol"),
+          col("trade.price").cast("double").alias("price"),
+          col("trade.quantity").cast("double").alias("quantity"),
+          col("trade.timestamp").cast("long").alias("ts_millis")
+      )
+)
 
-trade_df = trade_df.withColumn("timestamp", to_timestamp(col("timestamp")))
+# Converte de epoch_millis → timestamp real
+trade_df = trade_df.withColumn("timestamp", to_timestamp(col("ts_millis") / 1000))
 
-# --- Bronze
-bronze_stream = (
+
+# ============================================================
+# 5. --- BRONZE - Append
+# ============================================================
+bronze_output = (
     trade_df
     .withColumn("ingestion_date", current_date())
     .writeStream
@@ -67,11 +92,15 @@ bronze_stream = (
     .option("checkpointLocation", "s3a://bronze/_checkpoints/trades")
     .partitionBy("ingestion_date")
     .outputMode("append")
+    .trigger(processingTime="30 seconds")
     .start("s3a://bronze/trades")
 )
 
-# --- Silver (OHLCV 1min)
-silver_agg = (
+
+# ============================================================
+# 6. --- SILVER (OHLCV 1 min)
+# ============================================================
+ohlcv = (
     trade_df
     .withWatermark("timestamp", "10 minutes")
     .groupBy(
@@ -83,18 +112,22 @@ silver_agg = (
         spark_max("price").alias("high"),
         spark_min("price").alias("low"),
         last("price").alias("close"),
-        spark_sum((col("price").cast("double") * col("quantity").cast("double"))).alias("volume")
+        spark_sum(col("price") * col("quantity")).cast(DoubleType()).alias("volume")
     )
-    .withColumn("window_start", col("window").getItem("start"))
+    .withColumn("window_start", col("window.start"))
 )
 
-silver_stream = (
-    silver_agg
+silver_output = (
+    ohlcv
     .writeStream
     .format("delta")
     .option("checkpointLocation", "s3a://silver/_checkpoints/ohlcv_1min")
     .outputMode("complete")
+    .trigger(processingTime="30 seconds")
     .start("s3a://silver/ohlcv_1min")
 )
 
-spark.streams.awaitAnyTermination()
+# ============================================================
+# 7. --- Aguarda
+# ============================================================
+#spark.streams.awaitAnyTermination()

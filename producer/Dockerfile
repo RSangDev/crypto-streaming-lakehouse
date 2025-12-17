@@ -1,8 +1,21 @@
-# producer/Dockerfile
-FROM python:3.12-slim
+FROM python:3.11-slim
 
-RUN pip install --no-cache-dir confluent-kafka[avro] websocket-client
+# Dependências nativas do confluent-kafka
+RUN apt-get update && apt-get install -y \
+    gcc \
+    libc6-dev \
+    librdkafka-dev \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
 
-COPY producer.py /app/producer.py
+WORKDIR /app
 
-CMD ["python", "/app/producer.py"]
+# Dependências Python
+RUN pip install --no-cache-dir \
+    confluent-kafka \
+    confluent-kafka[avro] \
+    requests
+
+COPY producer.py .
+
+CMD ["python", "producer.py"]

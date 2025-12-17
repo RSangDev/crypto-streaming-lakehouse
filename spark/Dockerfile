@@ -1,7 +1,7 @@
 # ./spark/Dockerfile — usa binários oficiais do Apache Spark (sem Bitnami)
 FROM eclipse-temurin:17-jdk
 
-ARG SPARK_VERSION=3.5.3
+ARG SPARK_VERSION=4.0.1
 ARG HADOOP_VERSION=3
 
 ENV SPARK_HOME=/opt/spark
@@ -17,7 +17,8 @@ RUN curl -fsSL -o /tmp/spark.tgz "https://archive.apache.org/dist/spark/spark-${
  && rm /tmp/spark.tgz
 
 # Copia seus jars, jobs e schemas (se existirem)
-COPY jars/ ${SPARK_HOME}/jars/
+#COPY jars/ ${SPARK_HOME}/jars/
+COPY ../external-jars/ ${SPARK_HOME}/jars/
 COPY jobs/ /opt/spark/jobs/
 COPY schemas/ /opt/spark/schemas/
 

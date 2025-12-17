@@ -1,3 +1,2 @@
-apache-airflow-providers-apache-spark==4.7.0
-confluent-kafka[avro]
-delta-spark==3.0.0
+apache-airflow-providers-apache-spark==4.10.0
+confluent-kafka[avro]==2.3.0
