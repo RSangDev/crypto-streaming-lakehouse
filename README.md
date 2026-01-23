@@ -36,7 +36,9 @@ cd crypto-streaming-lakehouse
 
 ```
 
-### Inicie com Docker Compose:textdocker 
+### Inicie com Docker Compose: 
+
+### Antes de build, rode "bash download_jars.sh" para baixar dependências.
 
 ```bash
 
@@ -61,7 +63,9 @@ Carrega Parquets de data/ (copie do MinIO gold bucket manualmente, ou monte volu
 Pare:textdocker compose down -v
 
 # DEMO Uso
+![mermaid-diagram (1)](https://github.com/user-attachments/assets/6beceaa6-3ddc-44b5-ace3-ae11a595e8d9)
 
 Ingestão: Producer simula trades BTCUSDT — ajuste em producer/main.py para real API Binance.
 Monitoramento: Spark UI para jobs; MinIO para buckets (bronze/silver/gold).
 Viewer: Filtre símbolos/datas, veja candlesticks com volume, métricas (% change, volume total).
+
