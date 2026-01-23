@@ -1,33 +1,27 @@
-# ./spark/Dockerfile — usa binários oficiais do Apache Spark (sem Bitnami)
-FROM eclipse-temurin:17-jdk
-
-ARG SPARK_VERSION=4.0.1
-ARG HADOOP_VERSION=3
+# Use imagem oficial como base — já tem Spark instalado em /opt/spark
+FROM apache/spark:4.0.1-scala2.13-java21-python3-ubuntu
 
 ENV SPARK_HOME=/opt/spark
 ENV PATH=$SPARK_HOME/bin:$PATH
 
-RUN apt-get update && apt-get install -y curl python3 tar wget gnupg ca-certificates \
-    && apt-get clean && rm -rf /var/lib/apt/lists/*
+# Troca para root para instalar pacotes (se necessário; remova esse bloco se não precisar de curl/etc.)
+USER root
+RUN apt-get update && apt-get install -y curl wget gnupg ca-certificates \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*\
+    && pip install --no-cache-dir delta-spark==4.0.0
 
-# Baixa e extrai o Spark pré-compilado com Hadoop
-RUN curl -fsSL -o /tmp/spark.tgz "https://archive.apache.org/dist/spark/spark-${SPARK_VERSION}/spark-${SPARK_VERSION}-bin-hadoop${HADOOP_VERSION}.tgz" \
- && mkdir -p /opt && tar -xzf /tmp/spark.tgz -C /opt \
- && mv /opt/spark-${SPARK_VERSION}-bin-hadoop${HADOOP_VERSION} ${SPARK_HOME} \
- && rm /tmp/spark.tgz
+# Copia seus jars, jobs e schemas (paths relativos à raiz do contexto)
+COPY external-jars/ ${SPARK_HOME}/jars/
+COPY spark/jobs/ /opt/spark/jobs/
+COPY spark/schemas/ /opt/spark/schemas/
 
-# Copia seus jars, jobs e schemas (se existirem)
-#COPY jars/ ${SPARK_HOME}/jars/
-COPY ../external-jars/ ${SPARK_HOME}/jars/
-COPY jobs/ /opt/spark/jobs/
-COPY schemas/ /opt/spark/schemas/
+# Ajusta permissões para o user não-root (UID 185 da base)
+RUN chown -R 185:185 ${SPARK_HOME}/jars /opt/spark/jobs /opt/spark/schemas \
+    && chmod -R 755 ${SPARK_HOME}/bin ${SPARK_HOME}/jars
 
-# Cria um usuário não-root
-RUN useradd -ms /bin/bash sparkuser && chown -R sparkuser:sparkuser ${SPARK_HOME} /opt/spark
-USER sparkuser
+# Volta para o user não-root da base oficial
+USER 185
 WORKDIR ${SPARK_HOME}
 
 # Expor portas (opcionais, mapeadas no compose)
 EXPOSE 7077 8080
-
-# Nota: não definimos CMD aqui — o compose usará start-master/start-worker

@@ -1,99 +1,16 @@
 name: crypto-streaming-lakehouse
 
 services:
-  postgres:
-    container_name: postgres
-    image: postgres:13
-    environment:
-      POSTGRES_USER: airflow
-      POSTGRES_PASSWORD: airflow
-      POSTGRES_DB: airflow
-    ports:
-      - "5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U airflow"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
-  airflow-webserver:
-    container_name: airflow-webserver
-
-    build:
-      context: ./airflow
-      dockerfile: Dockerfile
-    # copia jars externos para o site-packages do pyspark antes de iniciar o airflow
-    command: >
-      bash -c "
-               airflow db migrate &&
-               airflow users create --username admin --password admin --firstname admin --lastname admin --role Admin --email admin@example.com || true &&
-               airflow webserver"
-    ports:
-      - "8080:8080"
-    environment:
-    
-
-      AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
-      #_PIP_ADDITIONAL_REQUIREMENTS: "apache-airflow-providers-apache-spark confluent-kafka[avro]"
-      # garante que pyspark veja os jars copiados
-      #PYSPARK_SUBMIT_ARGS: "--jars /home/airflow/.local/lib/python3.12/site-packages/pyspark/jars/* pyspark-shell"
-    volumes:
-      - ./dags:/opt/airflow/dags
-      - ./external-jars:/opt/external-jars
-      - ./logs:/opt/airflow/logs
-      - ./spark/jobs:/opt/spark/jobs
-      - ./warehouse:/opt/spark-warehouse
-      - ./spark/schemas:/opt/spark/schemas
-      - ./airflow-init.sh:/opt/airflow/airflow-init.sh
-      - ./airflow/requirements.txt:/requirements.txt
-    depends_on:
-      postgres:
-        condition: service_healthy
-    restart: unless-stopped
-
-  airflow-scheduler:
-    build:
-      context: ./airflow
-      dockerfile: Dockerfile
-    container_name: airflow-scheduler
-
-    # mesmo comportamento: copia jars antes de iniciar o scheduler
-    command: >    
-      bash -c "airflow scheduler"
-
-    environment:
-      #AIRFLOW_CONN_SPARK_DEFAULT: spark://spark-master:7077?deploy_mode=client
-      
-
-      AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
-      #_PIP_ADDITIONAL_REQUIREMENTS: "apache-airflow-providers-apache-spark"
-      #PYSPARK_SUBMIT_ARGS: "--jars /home/airflow/.local/lib/python3.12/site-packages/pyspark/jars/* pyspark-shell"
-    volumes:
-      - ./dags:/opt/airflow/dags
-      - ./external-jars:/opt/external-jars
-      - ./logs:/opt/airflow/logs
-      - ./spark/jobs:/opt/spark/jobs
-      - ./warehouse:/opt/spark-warehouse
-      - ./spark/schemas:/opt/spark/schemas
-      - ./airflow/requirements.txt:/requirements.txt
-    depends_on:
-      - airflow-webserver
-    
-    restart: unless-stopped
-
   zookeeper:
     image: confluentinc/cp-zookeeper:7.7.1
     container_name: zookeeper
-
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
     ports:
       - "2181:2181"
     restart: unless-stopped
+    networks:
+      - spark-net
 
   kafka:
     image: confluentinc/cp-kafka:7.7.1
@@ -115,8 +32,8 @@ services:
       interval: 10s
       timeout: 10s
       retries: 10
-
-
+    networks:
+      - spark-net
 
   producer:
     build: ./producer
@@ -130,14 +47,12 @@ services:
       KAFKA_BOOTSTRAP: kafka:9092
       SCHEMA_REGISTRY_URL: http://schema-registry:8081
     restart: unless-stopped
-
-
-
+    networks:
+      - spark-net
 
   schema-registry:
-    container_name: schema-registry
-
     image: confluentinc/cp-schema-registry:7.7.1
+    container_name: schema-registry
     depends_on:
       - kafka
     ports:
@@ -146,15 +61,17 @@ services:
       SCHEMA_REGISTRY_HOST_NAME: schema-registry
       SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka:9092
       SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
-
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8081/subjects"]
       interval: 10s
       timeout: 5s
       retries: 10
     restart: unless-stopped
+    networks:
+      - spark-net
 
   minio:
+    hostname: minio
     container_name: minio
     image: minio/minio
     command: server /data --console-address ":9001"
@@ -166,54 +83,98 @@ services:
       MINIO_ROOT_PASSWORD: minioadmin
     volumes:
       - ./minio/data:/data
+    networks:
+      - spark-net
     restart: unless-stopped
 
   spark-master:
-    image: apache/spark:4.0.1
+    build: 
+      context: .
+      dockerfile: spark/Dockerfile
+    image: custom-spark:4.0.1
     container_name: spark-master
-    environment:
-      - SPARK_NO_DAEMONIZE=true
-      - SPARK_MASTER_PORT=7077
-      - SPARK_MASTER_WEBUI_PORT=8080
-      - SPARK_DRIVER_EXTRA_CLASSPATH=/opt/external-jars/*
-      - SPARK_EXECUTOR_EXTRA_CLASSPATH=/opt/external-jars/*
-      - AWS_ACCESS_KEY_ID=minioadmin
-      - AWS_SECRET_ACCESS_KEY=minioadmin
-
+    working_dir: /opt/spark
     ports:
       - "8082:8080"
       - "7077:7077"
-    volumes:
-      - ./external-jars:/opt/external-jars
-      - ./spark/jobs:/opt/spark/jobs
-      - ./spark/schemas:/opt/spark/schemas
-      - ./warehouse:/opt/spark-warehouse
-    command: >
-      bash -c "/opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
-      --host spark-master --port 7077 --webui-port 8080"
+    command: '/opt/spark/bin/spark-class org.apache.spark.deploy.master.Master --host spark-master --port 7077 --webui-port 8080'
+    cpus: 1.0
+    mem_limit: 2g
+    networks:
+      - spark-net
 
   spark-worker:
-    image: apache/spark:4.0.1
+    build: 
+      context: .
+      dockerfile: spark/Dockerfile
+    image: custom-spark:4.0.1
     container_name: spark-worker
+    working_dir: /opt/spark
+    environment:
+      - SPARK_WORKER_CORES=4
+      - SPARK_WORKER_MEMORY=4g
     depends_on:
       - spark-master
-    environment:
-      - SPARK_NO_DAEMONIZE=true
-      - SPARK_WORKER_CORES=2
-      - SPARK_WORKER_MEMORY=2g
-      - SPARK_WORKER_PORT=7078
-      - SPARK_DRIVER_EXTRA_CLASSPATH=/opt/external-jars/*
-      - SPARK_EXECUTOR_EXTRA_CLASSPATH=/opt/external-jars/*
-      - AWS_ACCESS_KEY_ID=minioadmin
-      - AWS_SECRET_ACCESS_KEY=minioadmin
+    command: '/opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077'
+    cpus: 2.0
+    mem_limit: 4g
+    networks:
+      - spark-net
 
+  spark-streaming:
+    build: 
+      context: .
+      dockerfile: spark/Dockerfile
+    image: custom-spark:4.0.1
+    container_name: spark-streaming
+    working_dir: /opt/spark
+    depends_on:
+      - spark-master
+      - kafka
+      - minio
     volumes:
-      - ./external-jars:/opt/external-jars
-      - ./spark/jobs:/opt/spark/jobs
-      - ./spark/schemas:/opt/spark/schemas
-      - ./warehouse:/opt/spark-warehouse
-    command: >
-      bash -c "/opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077"
+      - ./spark-streaming:/opt/spark-streaming
+      - ./spark/schemas:/opt/schemas
+      - ./spark:/opt/spark/scripts
 
-volumes:
-  postgres_data:
+    command: >
+      /opt/spark/bin/spark-submit
+      --master spark://spark-master:7077
+      --deploy-mode client
+      --total-executor-cores 2
+      --executor-memory 512m
+      --conf spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension
+      --conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog
+      /opt/spark-streaming/streaming_lakehouse.py
+
+    cpus: 1.0
+    mem_limit: 1g
+    restart: unless-stopped
+    environment:
+      - SPARK_SUBMIT_OPTS=-Divy.cache.dir=/tmp/ivy -Divy.home=/tmp/ivy
+
+    networks:
+      - spark-net
+
+  spark-gold:
+    build: 
+      context: .
+      dockerfile: spark/Dockerfile
+    image: custom-spark:4.0.1
+    container_name: spark-gold
+    depends_on:
+      - spark-master
+      - minio
+    volumes:
+      - ./spark/jobs:/opt/spark/jobs
+      - ./spark:/opt/spark/scripts
+
+    command: 'sh -c "while true; do /opt/spark/bin/spark-submit --master spark://spark-master:7077 --deploy-mode client --executor-cores 1 --executor-memory 512m /opt/spark/jobs/gold_ohlcv_5min.py || echo \"Gold failed, retrying...\"; sleep 300; done"'
+    cpus: 1.0
+    mem_limit: 1g
+    networks:
+      - spark-net
+
+networks:
+  spark-net:
+    driver: bridge
